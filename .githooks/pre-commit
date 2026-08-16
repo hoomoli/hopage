@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+./scripts/check-repository-policy.sh
+./scripts/check-sensitive-files.sh
+./scripts/scan-staged-secrets.sh

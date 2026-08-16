@@ -1,0 +1,52 @@
+services:
+  hopage:
+    image: ${HOPAGE_IMAGE:-hopage:local}
+    build:
+      context: .
+    ports:
+      - "${HOPAGE_BIND_ADDRESS:-127.0.0.1}:${HOPAGE_PORT:-8080}:8080"
+    environment:
+      ASPNETCORE_HTTP_PORTS: "8080"
+      DATABASE_PATH: /data/hopage.db
+      LEGACY_SERVICES_PATH: /data/services.json
+      DATA_PROTECTION_KEYS_PATH: /data/keys
+      AUTH_PROVIDERS: ${AUTH_PROVIDERS:-authentik}
+      AUTHENTIK_ISSUER: ${AUTHENTIK_ISSUER:-}
+      AUTHENTIK_CLIENT_ID: ${AUTHENTIK_CLIENT_ID:-}
+      AUTHENTIK_CLIENT_SECRET: ${AUTHENTIK_CLIENT_SECRET:-}
+      AUTHENTIK_OAUTH_SCOPES: ${AUTHENTIK_OAUTH_SCOPES:-openid,profile}
+      AUTHENTIK_REQUIRE_HTTPS_METADATA: ${AUTHENTIK_REQUIRE_HTTPS_METADATA:-true}
+      AUTHENTIK_ALLOW_INSECURE_HTTP: ${AUTHENTIK_ALLOW_INSECURE_HTTP:-false}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_OAUTH_SCOPES: ${GOOGLE_OAUTH_SCOPES:-openid,profile}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_OAUTH_SCOPES: ${GITHUB_OAUTH_SCOPES:-read:user}
+      TRUST_FORWARDED_HEADERS: ${TRUST_FORWARDED_HEADERS:-false}
+      FORWARDED_HEADERS_KNOWN_PROXIES: ${FORWARDED_HEADERS_KNOWN_PROXIES:-}
+      FORWARDED_HEADERS_KNOWN_NETWORKS: ${FORWARDED_HEADERS_KNOWN_NETWORKS:-}
+      ALLOW_PRIVATE_PERSONAL_PROBES: ${ALLOW_PRIVATE_PERSONAL_PROBES:-false}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_SESSION_TOKEN: ${S3_SESSION_TOKEN:-}
+      S3_OBJECT_KEY: ${S3_OBJECT_KEY:-hopage.json}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
+      S3_ALLOW_INSECURE_HTTP: ${S3_ALLOW_INSECURE_HTTP:-false}
+    volumes:
+      - "${HOPAGE_DATA_SOURCE:-hopage-data}:/data"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  hopage-data:
+    name: ${HOPAGE_DATA_VOLUME:-hopage-data}
