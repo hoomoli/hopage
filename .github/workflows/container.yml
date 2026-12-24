@@ -1,0 +1,994 @@
+name: CI and container
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  DOTNET_NOLOGO: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+jobs:
+  secret-scan:
+    name: Scan repository secrets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out complete history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Test repository content policy
+        run: ./scripts/check-repository-policy-tests.sh
+
+      - name: Enforce repository content policy
+        run: ./scripts/check-repository-policy.sh
+
+      - name: Reject sensitive file names
+        run: ./scripts/check-sensitive-files.sh
+
+      - name: Test staged secret scanner
+        run: ./scripts/scan-staged-secrets-tests.sh
+
+      - name: Scan checked-out tree for secrets
+        run: ./scripts/scan-staged-secrets.sh
+
+      - name: Scan Git history for secrets
+        run: ./scripts/scan-git-secrets.sh
+
+  verify:
+    name: Verify source
+    needs: secret-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 10.0.x
+          dotnet-quality: ga
+
+      - name: Restore .NET dependencies
+        run: dotnet restore Hopage.sln --locked-mode
+
+      - name: Build .NET solution
+        run: dotnet build Hopage.sln --configuration Release --no-restore --no-incremental
+
+      - name: Test API
+        run: >-
+          dotnet test server/Hopage.Api.Tests/Hopage.Api.Tests.csproj
+          --configuration Release
+          --no-restore
+          --no-build
+
+      - name: Verify API publish excludes runtime data
+        run: |
+          printf '%s\n' '{"sentinel":"must-not-ship"}' \
+            > server/Hopage.Api/Data/services.json
+          dotnet publish server/Hopage.Api/Hopage.Api.csproj \
+            --configuration Release \
+            --no-restore \
+            --output "${{ runner.temp }}/hopage-publish" \
+            /p:UseAppHost=false
+          test ! -e "${{ runner.temp }}/hopage-publish/Data/services.json"
+
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+
+      - name: Test publish tag selection
+        run: python3 scripts/select-publish-tags.py --self-test
+
+      - name: Test Trivy image report policy
+        run: ./scripts/check-trivy-image-report-tests.sh
+
+      - name: Verify container workflow policy
+        run: ruby scripts/check-container-workflow.rb
+
+  verify-format:
+    name: Verify .NET formatting
+    needs: secret-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 10.0.x
+          dotnet-quality: ga
+
+      - name: Restore .NET dependencies
+        run: dotnet restore Hopage.sln --locked-mode
+
+      - name: Verify .NET formatting
+        run: dotnet format Hopage.sln --verify-no-changes --no-restore
+
+  verify-frontend:
+    name: Verify frontend
+    needs: secret-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Audit frontend dependencies
+        working-directory: client
+        run: npm audit --audit-level=high
+
+      - name: Build frontend
+        working-directory: client
+        run: npm run build
+
+  container-check:
+    name: Build and scan container
+    if: github.event_name == 'pull_request'
+    needs: secret-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image without publishing
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          pull: true
+          tags: hopage:security-amd64
+          provenance: false
+          sbom: false
+
+      - name: Export final image archive
+        run: docker image save --output "${{ runner.temp }}/hopage-amd64.tar" hopage:security-amd64
+
+      - name: Scan final image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          input: ${{ runner.temp }}/hopage-amd64.tar
+          scanners: secret,vuln
+          ignore-unfixed: true
+          exit-code: "0"
+          format: json
+          output: ${{ runner.temp }}/trivy-amd64-report.json
+          hide-progress: true
+          cache: false
+
+      - name: Enforce final image scan policy
+        run: ./scripts/check-trivy-image-report.sh "${{ runner.temp }}/trivy-amd64-report.json"
+
+      - name: Inspect pull request image
+        run: ./scripts/check-image-config.sh hopage:security-amd64
+
+  release-amd64:
+    name: Build and scan automatic amd64 release
+    if: github.event_name == 'push'
+    needs: secret-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      artifact_name: ${{ steps.artifact_name.outputs.name }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate image metadata
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=edge,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-,format=long
+          labels: |
+            org.opencontainers.image.title=Hopage
+            org.opencontainers.image.description=Self-hosted navigation dashboard
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build amd64 image archive
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          pull: true
+          tags: hopage:release-amd64
+          labels: ${{ steps.metadata.outputs.labels }}
+          provenance: false
+          sbom: false
+
+      - name: Export amd64 image archive
+        run: docker image save --output "${{ runner.temp }}/hopage-amd64.tar" hopage:release-amd64
+
+      - name: Scan amd64 image archive
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          input: ${{ runner.temp }}/hopage-amd64.tar
+          scanners: secret,vuln
+          ignore-unfixed: true
+          exit-code: "0"
+          format: json
+          output: ${{ runner.temp }}/trivy-amd64-report.json
+          hide-progress: true
+          cache: false
+
+      - name: Enforce amd64 image scan policy
+        run: ./scripts/check-trivy-image-report.sh "${{ runner.temp }}/trivy-amd64-report.json"
+
+      - name: Inspect scanned image
+        run: ./scripts/check-image-config.sh hopage:release-amd64
+
+      - name: Prepare scanned image transfer
+        run: |
+          cd "${{ runner.temp }}"
+          sha256sum hopage-amd64.tar > hopage-images.sha256
+
+      - name: Select scanned image artifact name
+        id: artifact_name
+        run: >-
+          printf 'name=hopage-amd64-image-%s-%s\n'
+          "$GITHUB_RUN_ID"
+          "$GITHUB_RUN_ATTEMPT"
+          >> "$GITHUB_OUTPUT"
+
+      - name: Upload scanned image archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.artifact_name.outputs.name }}
+          # Executable repository files must never cross into a packages:write job.
+          path: |
+            ${{ runner.temp }}/hopage-amd64.tar
+            ${{ runner.temp }}/hopage-images.sha256
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish-amd64-candidate:
+    name: Publish scanned amd64 candidate
+    if: github.event_name == 'push'
+    needs:
+      - secret-scan
+      - verify
+      - verify-format
+      - verify-frontend
+      - release-amd64
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.candidate.outputs.image_ref }}
+
+    steps:
+      - name: Download scanned image archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.release-amd64.outputs.artifact_name }}
+          path: ${{ runner.temp }}/release-images
+
+      - name: Verify transferred image archives
+        working-directory: ${{ runner.temp }}/release-images
+        run: |
+          set -euo pipefail
+          expected_files='hopage-amd64.tar'
+          actual_files="$(awk '{print $2}' hopage-images.sha256)"
+          if [[ "$actual_files" != "$expected_files" ]]; then
+            printf 'Image checksum manifest contains unexpected files.\n' >&2
+            exit 1
+          fi
+          sha256sum --check hopage-images.sha256
+
+      - name: Load and inspect transferred images
+        working-directory: ${{ runner.temp }}/release-images
+        run: |
+          set -euo pipefail
+          docker load --input hopage-amd64.tar
+
+          sensitive_names='^(AUTHENTIK_CLIENT_SECRET|GOOGLE_CLIENT_SECRET|GITHUB_CLIENT_SECRET|S3_ACCESS_KEY_ID|S3_SECRET_ACCESS_KEY|S3_SESSION_TOKEN|GHCR_TOKEN|DATABASE_URL|CONNECTION_STRING)='
+          failed=0
+          for image in hopage:release-amd64; do
+            matches="$(
+              docker image inspect "$image" --format '{{json .Config.Env}}' \
+                | jq -r --arg pattern "$sensitive_names" \
+                  '.[]? | select(test($pattern; "i")) | split("=")[0]'
+            )"
+            if [[ -n "$matches" ]]; then
+              while IFS= read -r name; do
+                printf 'Image %s contains forbidden environment variable %s.\n' \
+                  "$image" "$name" >&2
+              done <<< "$matches"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push scanned amd64 candidate
+        id: candidate
+        env:
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:build-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-amd64
+        run: |
+          docker tag hopage:release-amd64 "$IMAGE_REF"
+          docker push "$IMAGE_REF"
+          printf 'image_ref=%s\n' "$IMAGE_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Log out of GitHub Container Registry
+        if: always()
+        run: docker logout "${{ env.REGISTRY }}" || true
+
+  release-arm64:
+    name: Build and scan manual arm64 release
+    if: github.event_name == 'workflow_dispatch'
+    needs: secret-scan
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    outputs:
+      artifact_name: ${{ steps.artifact_name.outputs.name }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate image metadata
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=latest-arm64,enable={{is_default_branch}}
+            type=sha,prefix=sha-,suffix=-arm64,format=long
+          labels: |
+            org.opencontainers.image.title=Hopage
+            org.opencontainers.image.description=Self-hosted navigation dashboard
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build arm64 image archive
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          platforms: linux/arm64
+          push: false
+          load: true
+          pull: true
+          tags: hopage:release-arm64
+          labels: ${{ steps.metadata.outputs.labels }}
+          provenance: false
+          sbom: false
+
+      - name: Export arm64 image archive
+        run: docker image save --output "${{ runner.temp }}/hopage-arm64.tar" hopage:release-arm64
+
+      - name: Scan arm64 image archive
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          input: ${{ runner.temp }}/hopage-arm64.tar
+          scanners: secret,vuln
+          ignore-unfixed: true
+          exit-code: "0"
+          format: json
+          output: ${{ runner.temp }}/trivy-arm64-report.json
+          hide-progress: true
+          cache: false
+
+      - name: Enforce arm64 image scan policy
+        run: ./scripts/check-trivy-image-report.sh "${{ runner.temp }}/trivy-arm64-report.json"
+
+      - name: Inspect scanned image
+        run: ./scripts/check-image-config.sh hopage:release-arm64
+
+      - name: Prepare scanned image transfer
+        run: |
+          cd "${{ runner.temp }}"
+          sha256sum hopage-arm64.tar > hopage-images.sha256
+
+      - name: Select scanned image artifact name
+        id: artifact_name
+        run: >-
+          printf 'name=hopage-arm64-image-%s-%s\n'
+          "$GITHUB_RUN_ID"
+          "$GITHUB_RUN_ATTEMPT"
+          >> "$GITHUB_OUTPUT"
+
+      - name: Upload scanned image archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.artifact_name.outputs.name }}
+          # Executable repository files must never cross into a packages:write job.
+          path: |
+            ${{ runner.temp }}/hopage-arm64.tar
+            ${{ runner.temp }}/hopage-images.sha256
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish-arm64-candidate:
+    name: Publish scanned arm64 candidate
+    if: github.event_name == 'workflow_dispatch'
+    needs:
+      - secret-scan
+      - verify
+      - verify-format
+      - verify-frontend
+      - release-arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.candidate.outputs.image_ref }}
+
+    steps:
+      - name: Download scanned image archive
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.release-arm64.outputs.artifact_name }}
+          path: ${{ runner.temp }}/release-images
+
+      - name: Verify transferred image archive
+        working-directory: ${{ runner.temp }}/release-images
+        run: |
+          set -euo pipefail
+          expected_files='hopage-arm64.tar'
+          actual_files="$(awk '{print $2}' hopage-images.sha256)"
+          if [[ "$actual_files" != "$expected_files" ]]; then
+            printf 'Image checksum manifest contains unexpected files.\n' >&2
+            exit 1
+          fi
+          sha256sum --check hopage-images.sha256
+
+      - name: Load and inspect transferred image
+        working-directory: ${{ runner.temp }}/release-images
+        run: |
+          set -euo pipefail
+          docker load --input hopage-arm64.tar
+
+          sensitive_names='^(AUTHENTIK_CLIENT_SECRET|GOOGLE_CLIENT_SECRET|GITHUB_CLIENT_SECRET|S3_ACCESS_KEY_ID|S3_SECRET_ACCESS_KEY|S3_SESSION_TOKEN|GHCR_TOKEN|DATABASE_URL|CONNECTION_STRING)='
+          matches="$(
+            docker image inspect hopage:release-arm64 --format '{{json .Config.Env}}' \
+              | jq -r --arg pattern "$sensitive_names" \
+                '.[]? | select(test($pattern; "i")) | split("=")[0]'
+          )"
+          if [[ -n "$matches" ]]; then
+            while IFS= read -r name; do
+              printf 'Image hopage:release-arm64 contains forbidden environment variable %s.\n' \
+                "$name" >&2
+            done <<< "$matches"
+            exit 1
+          fi
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push scanned arm64 candidate
+        id: candidate
+        env:
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:build-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-arm64
+        run: |
+          docker tag hopage:release-arm64 "$IMAGE_REF"
+          docker push "$IMAGE_REF"
+          printf 'image_ref=%s\n' "$IMAGE_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Log out of GitHub Container Registry
+        if: always()
+        run: docker logout "${{ env.REGISTRY }}" || true
+
+  select-arm64-tags:
+    name: Select safe arm64 tags
+    if: github.event_name == 'workflow_dispatch'
+    needs: publish-arm64-candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tags: ${{ steps.publish_tags.outputs.tags }}
+      selection_attempt: ${{ steps.selection_context.outputs.run_attempt }}
+
+    steps:
+      - name: Check out tag selector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Generate image metadata
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=latest-arm64,enable={{is_default_branch}}
+            type=sha,prefix=sha-,suffix=-arm64,format=long
+
+      - name: Select tags against the current GitHub ref
+        id: publish_tags
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          METADATA_TAGS: ${{ steps.metadata.outputs.tags }}
+          TAG_SUFFIX: -arm64
+        run: python3 scripts/select-publish-tags.py
+
+      - name: Record tag selection attempt
+        id: selection_context
+        run: printf 'run_attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  publish-arm64-tags:
+    name: Publish manual arm64 tags
+    if: github.event_name == 'workflow_dispatch'
+    needs:
+      - publish-arm64-candidate
+      - select-arm64-tags
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    outputs:
+      subject_digest: ${{ steps.subject.outputs.digest }}
+
+    steps:
+      - name: Validate arm64 reference and tags
+        id: validate
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          IMAGE_TAGS: ${{ needs.select-arm64-tags.outputs.tags }}
+          SELECTION_ATTEMPT: ${{ needs.select-arm64-tags.outputs.selection_attempt }}
+          PLATFORM_REF: ${{ needs.publish-arm64-candidate.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+
+          platform_prefix="$IMAGE:build-$GITHUB_SHA-$GITHUB_RUN_ID-"
+          if [[ "$PLATFORM_REF" != "$platform_prefix"*"-arm64" ]]; then
+            printf 'Unexpected arm64 image reference: %s\n' "$PLATFORM_REF" >&2
+            exit 1
+          fi
+          platform_attempt="${PLATFORM_REF#"$platform_prefix"}"
+          platform_attempt="${platform_attempt%-arm64}"
+          if [[ ! "$platform_attempt" =~ ^[1-9][0-9]*$ ]]; then
+            printf 'Invalid platform image run attempt: %s\n' "$platform_attempt" >&2
+            exit 1
+          fi
+
+          if [[ ! "$SELECTION_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+            printf 'Invalid tag selection run attempt: %s\n' "$SELECTION_ATTEMPT" >&2
+            exit 1
+          fi
+          selection_is_current=false
+          if [[ "$SELECTION_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]; then
+            selection_is_current=true
+          else
+            printf 'Tag selection came from an earlier run attempt; publishing only the SHA tag.\n' >&2
+          fi
+
+          sha_ref="$IMAGE:sha-$GITHUB_SHA-arm64"
+          latest_ref=''
+          if [[ "$GITHUB_REF_TYPE" == branch && "$GITHUB_REF_NAME" == main ]]; then
+            latest_ref="$IMAGE:latest-arm64"
+          fi
+
+          validated_tags=()
+          saw_sha=false
+          saw_latest=false
+          while IFS= read -r tag; do
+            if [[ -z "$tag" ]]; then
+              continue
+            fi
+            if [[ "$tag" == "$sha_ref" ]]; then
+              if [[ "$saw_sha" == true ]]; then
+                printf 'Duplicate SHA image tag: %s\n' "$tag" >&2
+                exit 1
+              fi
+              saw_sha=true
+              validated_tags+=("$tag")
+            elif [[ -n "$latest_ref" && "$tag" == "$latest_ref" ]]; then
+              if [[ "$saw_latest" == true ]]; then
+                printf 'Duplicate latest image tag: %s\n' "$tag" >&2
+                exit 1
+              fi
+              saw_latest=true
+              if [[ "$selection_is_current" == true ]]; then
+                validated_tags+=("$tag")
+              fi
+            else
+              printf 'Unexpected image tag selected for publishing: %s\n' "$tag" >&2
+              exit 1
+            fi
+          done <<< "$IMAGE_TAGS"
+
+          if [[ "$saw_sha" != true ]]; then
+            printf 'The required commit SHA image tag was not selected.\n' >&2
+            exit 1
+          fi
+
+          {
+            printf 'tags<<VALIDATED_IMAGE_TAGS\n'
+            printf '%s\n' "${validated_tags[@]}"
+            printf 'VALIDATED_IMAGE_TAGS\n'
+            printf 'image_ref=%s\n' "$PLATFORM_REF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish arm64 tags from scanned image
+        env:
+          IMAGE_TAGS: ${{ steps.validate.outputs.tags }}
+          PLATFORM_REF: ${{ steps.validate.outputs.image_ref }}
+        run: |
+          create_args=()
+          while IFS= read -r tag; do
+            if [[ -n "$tag" ]]; then
+              create_args+=(--tag "$tag")
+            fi
+          done <<< "$IMAGE_TAGS"
+
+          if (( ${#create_args[@]} == 0 )); then
+            printf 'No validated publish tags were generated.\n' >&2
+            exit 1
+          fi
+
+          docker buildx imagetools create \
+            "${create_args[@]}" \
+            "$PLATFORM_REF"
+
+      - name: Resolve final arm64 SHA digest
+        id: subject
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          sha_ref="$IMAGE:sha-$GITHUB_SHA-arm64"
+          subject_digest="$(
+            docker buildx imagetools inspect "$sha_ref" \
+              --format '{{.Manifest.Digest}}'
+          )"
+          if [[ ! "$subject_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'Invalid published arm64 SHA digest: %s\n' "$subject_digest" >&2
+            exit 1
+          fi
+          printf 'digest=%s\n' "$subject_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Log out of GitHub Container Registry
+        if: always()
+        run: docker logout "${{ env.REGISTRY }}" || true
+
+  attest-arm64-provenance:
+    name: Attest manual arm64 provenance
+    if: github.event_name == 'workflow_dispatch'
+    needs: publish-arm64-tags
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+      packages: write
+
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Attest published arm64 SHA digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ needs.publish-arm64-tags.outputs.subject_digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Log out of GitHub Container Registry
+        if: always()
+        run: docker logout "${{ env.REGISTRY }}" || true
+
+  select-amd64-tags:
+    name: Select safe amd64 tags
+    if: github.event_name == 'push'
+    needs: publish-amd64-candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tags: ${{ steps.publish_tags.outputs.tags }}
+      selection_attempt: ${{ steps.selection_context.outputs.run_attempt }}
+
+    steps:
+      - name: Check out tag selector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Generate image metadata
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=edge,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-,format=long
+
+      - name: Select tags against the current GitHub ref
+        id: publish_tags
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          METADATA_TAGS: ${{ steps.metadata.outputs.tags }}
+        run: python3 scripts/select-publish-tags.py
+
+      - name: Record tag selection attempt
+        id: selection_context
+        run: printf 'run_attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  publish-amd64-tags:
+    name: Publish automatic amd64 tags
+    if: github.event_name == 'push'
+    needs:
+      - publish-amd64-candidate
+      - select-amd64-tags
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    outputs:
+      subject_digest: ${{ steps.subject.outputs.digest }}
+
+    steps:
+      - name: Validate manifest references and tags
+        id: validate
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          IMAGE_TAGS: ${{ needs.select-amd64-tags.outputs.tags }}
+          SELECTION_ATTEMPT: ${{ needs.select-amd64-tags.outputs.selection_attempt }}
+          PLATFORM_REF: ${{ needs.publish-amd64-candidate.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+
+          platform_prefix="$IMAGE:build-$GITHUB_SHA-$GITHUB_RUN_ID-"
+          if [[ "$PLATFORM_REF" != "$platform_prefix"*"-amd64" ]]; then
+            printf 'Unexpected amd64 image reference: %s\n' "$PLATFORM_REF" >&2
+            exit 1
+          fi
+          platform_attempt="${PLATFORM_REF#"$platform_prefix"}"
+          platform_attempt="${platform_attempt%-amd64}"
+          if [[ ! "$platform_attempt" =~ ^[1-9][0-9]*$ ]]; then
+            printf 'Invalid platform image run attempt: %s\n' "$platform_attempt" >&2
+            exit 1
+          fi
+
+          if [[ ! "$SELECTION_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+            printf 'Invalid tag selection run attempt: %s\n' "$SELECTION_ATTEMPT" >&2
+            exit 1
+          fi
+          # A failed-job rerun must not reuse a floating tag selected by an earlier attempt.
+          selection_is_current=false
+          if [[ "$SELECTION_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]; then
+            selection_is_current=true
+          else
+            printf 'Tag selection came from an earlier run attempt; publishing only the SHA tag.\n' >&2
+          fi
+
+          sha_ref="$IMAGE:sha-$GITHUB_SHA"
+          latest_ref=''
+          secondary_ref=''
+          semver_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ "$GITHUB_REF_TYPE" == branch && "$GITHUB_REF_NAME" == main ]]; then
+            latest_ref="$IMAGE:latest"
+            secondary_ref="$IMAGE:edge"
+          elif [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ $semver_pattern ]]; then
+            secondary_ref="$IMAGE:${GITHUB_REF_NAME#v}"
+          fi
+
+          validated_tags=()
+          saw_sha=false
+          saw_latest=false
+          saw_secondary=false
+          while IFS= read -r tag; do
+            if [[ -z "$tag" ]]; then
+              continue
+            fi
+            if [[ "$tag" == "$sha_ref" ]]; then
+              if [[ "$saw_sha" == true ]]; then
+                printf 'Duplicate SHA image tag: %s\n' "$tag" >&2
+                exit 1
+              fi
+              saw_sha=true
+              validated_tags+=("$tag")
+            elif [[ -n "$latest_ref" && "$tag" == "$latest_ref" ]]; then
+              if [[ "$saw_latest" == true ]]; then
+                printf 'Duplicate latest image tag: %s\n' "$tag" >&2
+                exit 1
+              fi
+              saw_latest=true
+              if [[ "$selection_is_current" == true ]]; then
+                validated_tags+=("$tag")
+              fi
+            elif [[ -n "$secondary_ref" && "$tag" == "$secondary_ref" ]]; then
+              if [[ "$saw_secondary" == true ]]; then
+                printf 'Duplicate floating or version image tag: %s\n' "$tag" >&2
+                exit 1
+              fi
+              saw_secondary=true
+              if [[ "$selection_is_current" == true ]]; then
+                validated_tags+=("$tag")
+              fi
+            else
+              printf 'Unexpected image tag selected for publishing: %s\n' "$tag" >&2
+              exit 1
+            fi
+          done <<< "$IMAGE_TAGS"
+
+          if [[ "$saw_sha" != true ]]; then
+            printf 'The required commit SHA image tag was not selected.\n' >&2
+            exit 1
+          fi
+
+          {
+            printf 'tags<<VALIDATED_IMAGE_TAGS\n'
+            printf '%s\n' "${validated_tags[@]}"
+            printf 'VALIDATED_IMAGE_TAGS\n'
+            printf 'image_ref=%s\n' "$PLATFORM_REF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish amd64 tags from scanned image
+        env:
+          IMAGE_TAGS: ${{ steps.validate.outputs.tags }}
+          PLATFORM_REF: ${{ steps.validate.outputs.image_ref }}
+        run: |
+          create_args=()
+          while IFS= read -r tag; do
+            if [[ -n "$tag" ]]; then
+              create_args+=(--tag "$tag")
+            fi
+          done <<< "$IMAGE_TAGS"
+
+          if (( ${#create_args[@]} == 0 )); then
+            printf 'No validated publish tags were generated.\n' >&2
+            exit 1
+          fi
+
+          docker buildx imagetools create \
+            "${create_args[@]}" \
+            "$PLATFORM_REF"
+
+      - name: Resolve final amd64 SHA digest
+        id: subject
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          sha_ref="$IMAGE:sha-$GITHUB_SHA"
+          subject_digest="$(
+            docker buildx imagetools inspect "$sha_ref" \
+              --format '{{.Manifest.Digest}}'
+          )"
+          if [[ ! "$subject_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'Invalid published amd64 SHA digest: %s\n' "$subject_digest" >&2
+            exit 1
+          fi
+          printf 'digest=%s\n' "$subject_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Log out of GitHub Container Registry
+        if: always()
+        run: docker logout "${{ env.REGISTRY }}" || true
+
+  attest-amd64-provenance:
+    name: Attest automatic amd64 provenance
+    if: github.event_name == 'push'
+    needs: publish-amd64-tags
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+      packages: write
+
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Attest published amd64 SHA digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ needs.publish-amd64-tags.outputs.subject_digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Log out of GitHub Container Registry
+        if: always()
+        run: docker logout "${{ env.REGISTRY }}" || true

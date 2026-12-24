@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <NuGetAuditMode>all</NuGetAuditMode>
+    <NuGetAuditLevel>high</NuGetAuditLevel>
+    <WarningsAsErrors>$(WarningsAsErrors);NU1903;NU1904</WarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="AWSSDK.S3" Version="4.0.102.1" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.Google" Version="10.0.11" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="10.0.11" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.11" />
+    <!-- Microsoft.Data.Sqlite still permits the CVE-2025-6965 bundle; keep the native SQLite floor explicit. -->
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Legacy dashboard data is host-owned runtime state and must never enter build or publish artifacts. -->
+    <Content Remove="Data/services.json" />
+  </ItemGroup>
+  <Target Name="RemoveLegacyDashboardDataFromArtifacts" AfterTargets="Build;Publish">
+    <ItemGroup>
+      <LegacyDashboardArtifact Include="$(TargetDir)Data/services.json" />
+      <LegacyDashboardArtifact Include="$(PublishDir)Data/services.json" Condition="'$(PublishDir)' != ''" />
+    </ItemGroup>
+    <Delete Files="@(LegacyDashboardArtifact)" />
+  </Target>
+</Project>
